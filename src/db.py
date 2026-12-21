@@ -211,6 +211,20 @@ def load_daily_totals(
         return pd.read_sql(sql, conn, params=params)
 
 
+def tickers_with_prices(tickers: list[str], db_path: Path | None = None) -> set[str]:
+    """Which of `tickers` have at least one stored price row (cheap DISTINCT
+    lookup instead of loading the whole price table)."""
+    if not tickers:
+        return set()
+    placeholders = ",".join("?" * len(tickers))
+    with connect(db_path) as conn:
+        rows = conn.execute(
+            f"SELECT DISTINCT ticker FROM prices WHERE ticker IN ({placeholders})",
+            list(tickers),
+        ).fetchall()
+    return {r["ticker"] for r in rows}
+
+
 def latest_price_date(ticker: str, db_path: Path | None = None) -> str | None:
     with connect(db_path) as conn:
         row = conn.execute(
@@ -277,3 +291,26 @@ def get_meta(key: str, db_path: Path | None = None) -> str | None:
     with connect(db_path) as conn:
         row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
     return row["value"] if row else None
+
+
+def set_meta_many(items: dict[str, str], db_path: Path | None = None) -> None:
+    if not items:
+        return
+    with connect(db_path) as conn:
+        conn.executemany(
+            "INSERT INTO meta(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            list(items.items()),
+        )
+
+
+def get_meta_many(keys: list[str], db_path: Path | None = None) -> dict[str, str]:
+    """Values for the given meta keys; missing keys are simply absent."""
+    if not keys:
+        return {}
+    placeholders = ",".join("?" * len(keys))
+    with connect(db_path) as conn:
+        rows = conn.execute(
+            f"SELECT key, value FROM meta WHERE key IN ({placeholders})", list(keys)
+        ).fetchall()
+    return {r["key"]: r["value"] for r in rows}

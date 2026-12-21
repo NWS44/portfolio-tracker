@@ -4,7 +4,8 @@ from __future__ import annotations
 import argparse
 import csv
 import io
-from datetime import date, datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -43,6 +44,7 @@ from db import (
     load_holdings,
     replace_holdings,
     set_meta,
+    set_meta_many,
     upsert_fx_rates,
     upsert_prices,
 )
@@ -55,11 +57,85 @@ FX_TICKERS = {
 # (split/dividend adjustments, late prints) overwrite stale rows.
 INCREMENTAL_LOOKBACK_DAYS = 3
 
+# Yahoo's chart API takes one symbol per request (yf.download is itself just
+# threads over per-symbol requests), so we fetch tickers concurrently. Kept
+# modest so a large portfolio doesn't trip Yahoo's rate limiting.
+MAX_FETCH_WORKERS = 6
+
+# Per-ticker "last fetched" timestamps live in the meta table under this
+# prefix (Taipei time, 'YYYY-MM-DD HH:MM'), so staleness is judged per ticker:
+# on the shared Streamlit Cloud DB, one user's refresh of their tickers says
+# nothing about another user's tickers.
+LAST_FETCH_KEY_PREFIX = "last_fetch:"
+
+# Regular-session close per market, in the exchange's own time zone. Data is
+# treated as settled a little after the close (closing auction / Yahoo lag).
+MARKET_CLOSES = {
+    "TW": ("Asia/Taipei", time(13, 30)),
+    "US": ("America/New_York", time(16, 0)),
+}
+CLOSE_SETTLE = timedelta(minutes=20)
+# Fallback fixed offsets if the tz database is unavailable (ignores US DST,
+# which only shifts the detected close by an hour).
+_FALLBACK_OFFSETS = {"Asia/Taipei": 8, "America/New_York": -5}
+
+
+def _tz(name: str):
+    if ZoneInfo is not None:
+        try:
+            return ZoneInfo(name)
+        except Exception:
+            pass
+    return timezone(timedelta(hours=_FALLBACK_OFFSETS.get(name, 0)))
+
+
+def latest_settled_close(market: str, now: datetime) -> datetime | None:
+    """Most recent weekday close (+ settle time) of `market` at or before `now`
+    (aware datetime). Exchange holidays aren't modelled: on a holiday this
+    returns that day's would-be close, which only costs one cheap incremental
+    fetch."""
+    if market not in MARKET_CLOSES:
+        return None
+    tz_name, close_t = MARKET_CLOSES[market]
+    local_now = now.astimezone(_tz(tz_name))
+    day = local_now.date()
+    for _ in range(8):
+        settled = datetime.combine(day, close_t, tzinfo=_tz(tz_name)) + CLOSE_SETTLE
+        if day.weekday() < 5 and settled <= local_now:
+            return settled
+        day -= timedelta(days=1)
+    return None
+
+
+def _parse_taipei(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    try:
+        return datetime.strptime(ts, "%Y-%m-%d %H:%M").replace(tzinfo=_tz("Asia/Taipei"))
+    except ValueError:
+        return None
+
+
+def stale_tickers(
+    market_by_ticker: dict[str, str],
+    last_fetch_by_ticker: dict[str, str],
+    now: datetime | None = None,
+) -> list[str]:
+    """Tickers whose last fetch predates their market's latest settled close
+    (or that were never fetched) — i.e. a new close exists that we don't have."""
+    now = now or datetime.now(timezone.utc)
+    out = []
+    for ticker, market in market_by_ticker.items():
+        last = _parse_taipei(last_fetch_by_ticker.get(ticker))
+        close = latest_settled_close(market, now)
+        if last is None or (close is not None and last < close):
+            out.append(ticker)
+    return out
+
 
 def _taipei_now_str() -> str:
     """Return current Taipei time as 'YYYY-MM-DD HH:MM' (24hr)."""
-    tz = ZoneInfo("Asia/Taipei") if ZoneInfo is not None else timezone(timedelta(hours=8))
-    return datetime.now(tz).strftime("%Y-%m-%d %H:%M")
+    return datetime.now(_tz("Asia/Taipei")).strftime("%Y-%m-%d %H:%M")
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_HOLDINGS = ROOT / "config" / "holdings.yaml"
@@ -256,46 +332,75 @@ def sync_holdings_from_rows(rows: list[dict]) -> int:
     return replace_holdings(rows)
 
 
-def _latest_quote_row(ticker: str) -> pd.DataFrame:
-    """Fetch the latest quote (current/last price) via the quote endpoint.
+PRICE_COLUMNS = ["ticker", "date", "open", "high", "low", "close", "volume"]
 
-    yfinance's historical OHLC API can lag a few hours after market close.
-    This pulls regularMarketPrice + regularMarketTime to fill the gap.
-    Returns an empty DataFrame if no live quote is available.
-    """
-    try:
-        yf = _get_yf()
-        info = yf.Ticker(ticker).info
-    except Exception:
+
+def _quote_row_from_meta(ticker: str, meta: dict) -> pd.DataFrame:
+    """Latest quote (regularMarketPrice at regularMarketTime) as a one-row
+    price frame, read from the chart metadata Yahoo returns with every history
+    request — so it costs no extra request (the old `.info` lookup was a
+    separate, much slower quoteSummary call). The daily OHLC series can lag
+    a few hours after the close; this fills that gap.
+    Returns an empty DataFrame if the metadata has no usable quote."""
+    price = meta.get("regularMarketPrice")
+    market_time = meta.get("regularMarketTime")
+    if not price or price <= 0 or not isinstance(market_time, (int, float)):
         return pd.DataFrame()
-
-    price = info.get("regularMarketPrice")
-    market_time = info.get("regularMarketTime")
-    if not price or price <= 0 or not market_time:
-        return pd.DataFrame()
-
-    tz_name = info.get("exchangeTimezoneName")
-    tz = None
-    if tz_name and ZoneInfo is not None:
-        try:
-            tz = ZoneInfo(tz_name)
-        except Exception:
-            tz = None
-    if tz is None:
-        tz = timezone.utc
-
+    tz = _tz(meta["exchangeTimezoneName"]) if meta.get("exchangeTimezoneName") else timezone.utc
     dt = datetime.fromtimestamp(market_time, tz=tz)
-    return pd.DataFrame([
-        {
-            "ticker": ticker,
-            "date": dt.strftime("%Y-%m-%d"),
-            "open": info.get("regularMarketOpen") or price,
-            "high": info.get("regularMarketDayHigh") or price,
-            "low": info.get("regularMarketDayLow") or price,
-            "close": float(price),
-            "volume": info.get("regularMarketVolume") or 0,
-        }
-    ])
+    return pd.DataFrame([{
+        "ticker": ticker,
+        "date": dt.strftime("%Y-%m-%d"),
+        "open": meta.get("regularMarketOpen") or price,
+        "high": meta.get("regularMarketDayHigh") or price,
+        "low": meta.get("regularMarketDayLow") or price,
+        "close": float(price),
+        "volume": meta.get("regularMarketVolume") or 0,
+    }])
+
+
+def _history_to_rows(ticker: str, df: pd.DataFrame | None) -> pd.DataFrame:
+    """yfinance history frame → long-form price rows for the DB. Drops rows
+    with null or zero close (market holidays / bad data)."""
+    if df is None or df.empty:
+        return pd.DataFrame(columns=PRICE_COLUMNS)
+    if isinstance(df.columns, pd.MultiIndex):
+        df = df.copy()
+        df.columns = df.columns.get_level_values(0)
+    df = df.reset_index()
+    df.columns = [str(c).lower() for c in df.columns]
+    # Exchange-local calendar date (the index is tz-aware in the exchange's tz).
+    df["date"] = [pd.Timestamp(d).strftime("%Y-%m-%d") for d in df["date"]]
+    df["ticker"] = ticker
+    for col in PRICE_COLUMNS:
+        if col not in df.columns:
+            df[col] = None
+    df = df[PRICE_COLUMNS]
+    return df[df["close"].notna() & (df["close"] > 0)]
+
+
+def _fetch_history(
+    ticker: str,
+    start: str | None = None,
+    end: str | None = None,
+    period: str | None = None,
+) -> tuple[pd.DataFrame, dict]:
+    """One request for one ticker: daily history plus the chart metadata that
+    comes back in the same response. Use either (start, end) or `period`."""
+    yf = _get_yf()
+    tk = yf.Ticker(ticker)
+    kwargs = dict(auto_adjust=False, actions=False)
+    if period:
+        hist = tk.history(period=period, **kwargs)
+    else:
+        hist = tk.history(start=start, end=end, **kwargs)
+    try:
+        # Raw chart `meta` stored by history() itself. (get_history_metadata()
+        # would fire an extra intraday request to add trading periods.)
+        meta = dict(tk._lazy_load_price_history()._history_metadata or {})
+    except Exception:
+        meta = {}
+    return _history_to_rows(ticker, hist), meta
 
 
 def _download_one(
@@ -304,34 +409,8 @@ def _download_one(
     end: str | None = None,
     period: str | None = None,
 ) -> pd.DataFrame:
-    """Download one ticker; returns long-form DataFrame ready for DB.
-    Use either (start, end) for a date range or `period` (e.g. 'max') for full history.
-    Drops rows with null or zero close price (market holidays / bad data).
-    """
-    yf = _get_yf()
-    kwargs = dict(progress=False, auto_adjust=False, actions=False)
-    if period:
-        df = yf.download(ticker, period=period, **kwargs)
-    else:
-        df = yf.download(ticker, start=start, end=end, **kwargs)
-
-    if df is None or df.empty:
-        return pd.DataFrame()
-
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
-
-    df = df.reset_index()
-    df.columns = [str(c).lower() for c in df.columns]
-    df["ticker"] = ticker
-    df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
-    keep = ["ticker", "date", "open", "high", "low", "close", "volume"]
-    for col in keep:
-        if col not in df.columns:
-            df[col] = None
-    df = df[keep]
-    df = df[df["close"].notna() & (df["close"] > 0)]
-    return df
+    """Download one ticker's daily history as DB-ready rows (no live quote)."""
+    return _fetch_history(ticker, start=start, end=end, period=period)[0]
 
 
 def fetch_fx_rates(
@@ -405,54 +484,62 @@ def fetch_for_tickers(
     init_db()
     today = date.today()
     end = (today + timedelta(days=1)).isoformat()
-    total = 0
+    tickers = list(dict.fromkeys(tickers))  # de-dup, keep order
 
+    # 1. Decide each ticker's range (DB reads stay on this thread).
+    plans: dict[str, tuple[str | None, str | None]] = {}  # ticker → (start, period)
     for t in tickers:
-        period: str | None = None
-        start: str | None = None
-
-        if max_history:
-            period = "max"
-        else:
-            last = latest_price_date(t)
-            if last is None:
-                period = "max"
-            elif full_refresh:
-                period = "max"
-            else:
-                last_d = datetime.strptime(last, "%Y-%m-%d").date()
-                if last_d.isoformat() > today.isoformat():
-                    print(f"[skip] {t} — already current ({last})")
-                    continue
-                start = (last_d - timedelta(days=INCREMENTAL_LOOKBACK_DAYS)).isoformat()
-
-        try:
-            df = _download_one(t, start=start, end=end if start else None, period=period)
-        except Exception as e:
-            print(f"[error] {t}: {e}")
+        last = None if (max_history or full_refresh) else latest_price_date(t)
+        if last is None:
+            plans[t] = (None, "max")
             continue
+        last_d = datetime.strptime(last, "%Y-%m-%d").date()
+        if last_d > today:
+            print(f"[skip] {t} — already current ({last})")
+            continue
+        plans[t] = ((last_d - timedelta(days=INCREMENTAL_LOOKBACK_DAYS)).isoformat(), None)
 
-        # Supplement with latest quote if historical API is behind
+    # 2. Fetch concurrently: one request per ticker returns both the history
+    #    and the live quote (chart metadata).
+    def _job(t: str):
+        start, period = plans[t]
         try:
-            quote_df = _latest_quote_row(t)
-            if not quote_df.empty:
-                quote_date = quote_df["date"].iloc[0]
-                if df.empty or quote_date > df["date"].max():
-                    df = pd.concat([df, quote_df], ignore_index=True)
-                    print(f"[live] {t} — added live quote for {quote_date} (close={quote_df['close'].iloc[0]})")
+            df, meta = _fetch_history(t, start=start, end=end if start else None, period=period)
         except Exception as e:
-            print(f"[warn] {t} quote supplement failed: {e}")
+            return t, None, e
+        quote_df = _quote_row_from_meta(t, meta)
+        if not quote_df.empty:
+            quote_date = quote_df["date"].iloc[0]
+            if df.empty or quote_date > df["date"].max():
+                df = pd.concat([df, quote_df], ignore_index=True)
+                print(f"[live] {t} — added live quote for {quote_date} (close={quote_df['close'].iloc[0]})")
+        return t, df, None
 
+    results = []
+    if plans:
+        with ThreadPoolExecutor(max_workers=min(MAX_FETCH_WORKERS, len(plans))) as pool:
+            results = list(pool.map(_job, plans))
+
+    # 3. Write results (SQLite writes on this thread).
+    total = 0
+    for t, df, err in results:
+        if err is not None:
+            print(f"[error] {t}: {err}")
+            continue
         if df.empty:
+            start, period = plans[t]
             label = f"period={period}" if period else f"{start} → {end}"
             print(f"[empty] {t} — no rows ({label})")
             continue
-
         n = upsert_prices(df)
         total += n
         print(f"[ok]   {t}: {n} rows ({df['date'].min()} → {df['date'].max()})")
 
-    set_meta("last_price_fetch", _taipei_now_str())
+    # Mark every attempted ticker as fetched (even on error/empty) so the
+    # auto-refresh doesn't hammer Yahoo for a delisted or bad symbol.
+    now_s = _taipei_now_str()
+    set_meta_many({LAST_FETCH_KEY_PREFIX + t: now_s for t in tickers})
+    set_meta("last_price_fetch", now_s)
     return total
 
 

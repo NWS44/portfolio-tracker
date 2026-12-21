@@ -21,12 +21,16 @@ sys.path.insert(0, str(ROOT / "src"))
 from compute_totals import compute_daily_totals  # noqa: E402
 from db import (  # noqa: E402
     get_meta,
+    get_meta_many,
     init_db,
     load_fx_rates,
     load_prices,
+    tickers_with_prices,
 )
 from fetch_prices import (  # noqa: E402
+    LAST_FETCH_KEY_PREFIX,
     aggregate_transactions,
+    stale_tickers,
     fetch_for_tickers,
     fetch_fx_rates,
     parse_holdings_yaml,
@@ -658,6 +662,10 @@ def _register_plotly_template(
     font_color: str,
     colorway: list[str],
 ) -> None:
+    # Streamlit re-executes this module on every rerun, but pio.templates is
+    # process-global: build each template once (deepcopy + validation is slow).
+    if name in pio.templates:
+        return
     t = copy.deepcopy(pio.templates["plotly_dark"])
     t.layout.paper_bgcolor = "rgba(0,0,0,0)"
     t.layout.plot_bgcolor = plot_bg
@@ -699,6 +707,8 @@ def _register_light_plotly_template(
     font_color: str,
     colorway: list[str],
 ) -> None:
+    if name in pio.templates:  # once per process; see _register_plotly_template
+        return
     t = copy.deepcopy(pio.templates["plotly_white"])
     t.layout.paper_bgcolor = paper
     t.layout.plot_bgcolor = plot_bg
@@ -1167,8 +1177,7 @@ def _ensure_prices_loaded(tickers: list[str]) -> None:
     # Clearing the flag keeps it from forcing repeat fetches once handled.
     st.session_state.pop("holdings_changed", False)
 
-    prices_df = load_prices(tickers=tickers)
-    have_tickers = set(prices_df["ticker"].unique()) if not prices_df.empty else set()
+    have_tickers = tickers_with_prices(tickers)
     missing = [t for t in tickers if t not in have_tickers]
 
     if missing:
@@ -1186,14 +1195,36 @@ def _ensure_prices_loaded(tickers: list[str]) -> None:
         get_fx_rates.clear()
 
         # Re-check what we actually got
-        prices_after = load_prices(tickers=tickers)
-        got_tickers = set(prices_after["ticker"].unique()) if not prices_after.empty else set()
+        got_tickers = tickers_with_prices(tickers)
         still_missing = [t for t in tickers if t not in got_tickers]
         if still_missing:
             fetch_msg.error(
                 f"Yahoo Finance returned no data for: {', '.join(still_missing)}. "
                 f"Check the ticker symbols (US: plain, TW: append .TW or .TWO)."
             )
+
+
+def _auto_refresh_stale(market_by_ticker: dict[str, str]) -> None:
+    """Fetch tickers whose market has closed since they were last fetched, so
+    the dashboard picks up each new close without a manual Refresh click.
+    Staleness is per ticker (see fetch_prices.stale_tickers); a fetch marks a
+    ticker fresh even if Yahoo fails, so this never retries in a loop."""
+    keys = [LAST_FETCH_KEY_PREFIX + t for t in market_by_ticker]
+    last = {
+        k[len(LAST_FETCH_KEY_PREFIX):]: v for k, v in get_meta_many(keys).items()
+    }
+    stale = stale_tickers(market_by_ticker, last)
+    if not stale:
+        return
+    with st.spinner(f"Updating prices after the latest market close ({len(stale)} ticker(s))..."):
+        try:
+            fetch_for_tickers(stale)
+            if any(market_by_ticker[t] == "US" for t in stale):
+                fetch_fx_rates()
+        except Exception as e:
+            st.warning(f"Automatic price update failed: {e}")
+    get_prices.clear()
+    get_fx_rates.clear()
 
 
 def attach_twd_value(totals: pd.DataFrame, fx: pd.DataFrame) -> pd.DataFrame:
@@ -1240,24 +1271,59 @@ def attach_twd_value(totals: pd.DataFrame, fx: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def _ffill_pivot(totals_twd: pd.DataFrame) -> pd.DataFrame:
+PIVOT_COLS = ("value_twd", "value", "shares", "price_twd", "close_price")
+
+# History loaded for the 1D…1Y performance figures: a year plus a margin so
+# the 1Y start point exists even across weekends/holidays.
+PERF_LOOKBACK_DAYS = 380
+
+
+class Pivots:
+    """date × ticker pivots of a totals frame, built with ONE pivot_table call
+    and cached, instead of re-pivoting the same frame for every chart/metric.
+    Returned frames are shared: callers must not modify them in place."""
+
+    def __init__(self, totals: pd.DataFrame):
+        self.empty = totals.empty
+        cols = [c for c in PIVOT_COLS if c in totals.columns]
+        self.columns = set(cols)
+        self._wide = (
+            None if self.empty or not cols
+            else totals.pivot_table(
+                index="date", columns="ticker", values=cols, aggfunc="last"
+            ).sort_index()
+        )
+        self._cache: dict[tuple[str, str], pd.DataFrame] = {}
+
+    def ffilled(self, col: str) -> pd.DataFrame:
+        """Forward-filled across one-market holidays; NaN before first appearance."""
+        key = ("ffill", col)
+        if key not in self._cache:
+            self._cache[key] = self._wide[col].ffill()
+        return self._cache[key]
+
+    def filled0(self, col: str) -> pd.DataFrame:
+        """Forward-filled, and 0 before a ticker first appears."""
+        key = ("zero", col)
+        if key not in self._cache:
+            self._cache[key] = self.ffilled(col).fillna(0.0)
+        return self._cache[key]
+
+
+def _as_pivots(src: pd.DataFrame | Pivots) -> Pivots:
+    return src if isinstance(src, Pivots) else Pivots(src)
+
+
+def _ffill_pivot(src: pd.DataFrame | Pivots) -> pd.DataFrame:
     """date × ticker pivot of value_twd, forward-filled across one-market holidays.
     Pre-IPO cells (before a ticker's first trade) are filled with 0 so they don't
     appear in the stack."""
-    if totals_twd.empty:
-        return pd.DataFrame()
-    return (
-        totals_twd.pivot_table(
-            index="date", columns="ticker", values="value_twd", aggfunc="last"
-        )
-        .sort_index()
-        .ffill()
-        .fillna(0)
-    )
+    pv = _as_pivots(src)
+    return pd.DataFrame() if pv.empty else pv.filled0("value_twd")
 
 
 def combined_twd_series(
-    totals_twd: pd.DataFrame, start_at_first: bool = False
+    totals_twd: pd.DataFrame | Pivots, start_at_first: bool = False
 ) -> pd.DataFrame:
     """Per-day combined portfolio value in TWD.
     Forward-fills each ticker's value so a one-market holiday (US closed but TW
@@ -1284,19 +1350,14 @@ def combined_twd_series(
     return out
 
 
-def _pivot0(totals_twd: pd.DataFrame, col: str) -> pd.DataFrame:
+def _pivot0(src: pd.DataFrame | Pivots, col: str) -> pd.DataFrame:
     """date × ticker pivot of `col`, ffilled across holidays and 0-filled before
     a ticker first appears."""
-    return (
-        totals_twd.pivot_table(index="date", columns="ticker", values=col, aggfunc="last")
-        .sort_index()
-        .ffill()
-        .fillna(0.0)
-    )
+    return _as_pivots(src).filled0(col)
 
 
 def market_gain_by_ticker(
-    totals_twd: pd.DataFrame,
+    totals_twd: pd.DataFrame | Pivots,
     value_col: str = "value_twd",
     price_col: str = "price_twd",
 ) -> pd.DataFrame:
@@ -1310,14 +1371,15 @@ def market_gain_by_ticker(
     so this equals a plain value.diff() (and it also cleanly zeroes the spike on
     a ticker's first appearance). Feeds the daily-gain charts, the summary
     cards and the performance figures so purchases don't read as gains."""
-    if totals_twd.empty:
+    pv = _as_pivots(totals_twd)
+    if pv.empty:
         return pd.DataFrame()
-    value = _pivot0(totals_twd, value_col)
-    shares = _pivot0(totals_twd, "shares")
-    if price_col in totals_twd.columns:
+    value = pv.filled0(value_col)
+    shares = pv.filled0("shares")
+    if price_col in pv.columns:
         # Explicit price, so a full sell-out day (shares 0, value 0) still
         # prices the shares that left at that day's close.
-        price_per_share = _pivot0(totals_twd, price_col)
+        price_per_share = pv.filled0(price_col)
     else:
         price_per_share = value.div(shares).where(shares > 0, 0.0)
     dshares = shares.diff()
@@ -1348,7 +1410,7 @@ def portfolio_tickers(holdings: pd.DataFrame, transactions: list[dict] | None) -
     return tickers
 
 
-def stacked_twd_long(totals_twd: pd.DataFrame) -> pd.DataFrame:
+def stacked_twd_long(totals_twd: pd.DataFrame | Pivots) -> pd.DataFrame:
     """Long-form table for the per-ticker stacked area chart.
     Forward-fills each ticker's value across holidays so the stack is continuous;
     pre-IPO contributions stay at 0."""
@@ -1426,7 +1488,8 @@ def main() -> None:
     theme = THEMES[theme_name]
 
     st.markdown(theme["css"], unsafe_allow_html=True)
-    pio.templates.default = theme["plotly"]
+    if pio.templates.default != theme["plotly"]:
+        pio.templates.default = theme["plotly"]
 
     title_col, theme_col, refresh_col, hide_col = st.columns(
         [4, 1.8, 1.4, 1.4], vertical_alignment="center"
@@ -1507,8 +1570,10 @@ def main() -> None:
         market_map.setdefault(t["ticker"], t["market"])
 
     # Fetch any tickers missing from the shared price cache (e.g. first run on
-    # Streamlit Cloud, or a newly added ticker).
+    # Streamlit Cloud, or a newly added ticker), then any whose market has
+    # closed since they were last fetched.
     _ensure_prices_loaded(tickers)
+    _auto_refresh_stale({t: market_map[t] for t in tickers})
 
     # Date-range control (main page). "All" = first buy date → today for a
     # transaction log; otherwise the full available price history.
@@ -1561,21 +1626,26 @@ def main() -> None:
         return
 
     totals_twd = attach_twd_value(totals, fx)
+    # Pivot once; every chart and metric below reads from these.
+    pv = Pivots(totals_twd)
 
-    def _pivot_ffill(col: str) -> pd.DataFrame:
-        return (
-            totals_twd.pivot_table(
-                index="date", columns="ticker", values=col, aggfunc="last"
-            )
-            .sort_index()
-            .ffill()
+    # The 1D…1Y performance figures need about a year of history whatever
+    # range is picked for the charts, so they get their own, longer window.
+    perf_start = min(start_d, end_d - timedelta(days=PERF_LOOKBACK_DAYS)).isoformat()
+    if perf_start < start_s:
+        perf_prices = get_prices(tuple(tickers), perf_start, end_s)
+        perf_totals = compute_daily_totals(
+            holdings=holdings, prices=perf_prices, transactions=transactions
         )
+        perf_pv = Pivots(attach_twd_value(perf_totals, fx))
+    else:
+        perf_pv = pv
 
-    twd_pivot = _pivot_ffill("value_twd")
-    native_pivot = _pivot_ffill("value")
+    twd_pivot = pv.ffilled("value_twd")
+    native_pivot = pv.ffilled("value")
     # Daily market gain (buy/sell cash flows removed), TWD and native currency.
-    mkt_gain_tkr = market_gain_by_ticker(totals_twd)
-    mkt_gain_native = market_gain_by_ticker(totals_twd, "value", "close_price")
+    mkt_gain_tkr = market_gain_by_ticker(pv)
+    mkt_gain_native = market_gain_by_ticker(pv, "value", "close_price")
 
     tw_tickers = [t for t, m in market_map.items() if m == "TW" and t in twd_pivot.columns]
     us_tickers = [t for t, m in market_map.items() if m == "US" and t in twd_pivot.columns]
@@ -1724,19 +1794,11 @@ def main() -> None:
         view["daily_gain_pct"] = (
             (view["last_close"] / view["prev_close"] - 1.0) * 100.0
         ).where(view["prev_close"].notna() & (view["prev_close"] != 0))
-        view["daily_gain_twd"] = view.apply(
-            lambda r: r["daily_gain"] if r["currency"] == "TWD"
-            else (r["daily_gain"] * r["fx_rate"]) if pd.notna(r["fx_rate"]) else None,
-            axis=1,
-        )
-        view["market_value_twd"] = view.apply(
-            lambda r: r["market_value"] if r["currency"] == "TWD" else r["market_value"] * (r["fx_rate"] or 0),
-            axis=1,
-        )
-        view["cost_value_twd"] = view.apply(
-            lambda r: r["cost_value"] if r["currency"] == "TWD" else r["cost_value"] * (r["fx_rate"] or 0),
-            axis=1,
-        )
+        # TWD rows pass through; USD rows × FX (NaN if no rate is available).
+        to_twd = view["fx_rate"].where(view["currency"] != "TWD", 1.0)
+        view["daily_gain_twd"] = view["daily_gain"] * to_twd
+        view["market_value_twd"] = view["market_value"] * to_twd
+        view["cost_value_twd"] = view["cost_value"] * to_twd
         view["unrealized_pl_twd"] = view["market_value_twd"] - view["cost_value_twd"]
         # Build a Styler so gain/loss columns render green/red.
         # NumberColumn formats don't support per-cell color, but Styler
@@ -1911,27 +1973,39 @@ def main() -> None:
                 st.plotly_chart(fig, width="stretch")
 
     with tab_portfolio:
-        ffill_twd = _ffill_pivot(totals_twd)
-        combined = combined_twd_series(totals_twd, start_at_first=date_aware)
+        ffill_twd = _ffill_pivot(pv)
+        combined = combined_twd_series(pv, start_at_first=date_aware)
         # Total daily market gain (buy/sell cash flows removed) = row-sum of the
-        # per-ticker gain computed above; used for both the gain charts and the
-        # performance figures so that buying more never reads as a "gain".
+        # per-ticker gain; used for the gain charts and the performance figures
+        # so that buying more never reads as a "gain".
         total_mkt_gain = (
             mkt_gain_tkr.sum(axis=1) if not mkt_gain_tkr.empty else pd.Series(dtype=float)
         )
         # Combined value per day (holiday-ffilled), for daily return denominators.
-        val_series = _pivot0(totals_twd, "value_twd").sum(axis=1)
+        val_series = pv.filled0("value_twd").sum(axis=1)
+
+        # Performance figures use the longer perf window (see perf_pv above).
+        if perf_pv is pv:
+            perf_combined, perf_gain, perf_val = combined, total_mkt_gain, val_series
+        else:
+            perf_combined = combined_twd_series(perf_pv, start_at_first=date_aware)
+            perf_gain_tkr = market_gain_by_ticker(perf_pv)
+            perf_gain = (
+                perf_gain_tkr.sum(axis=1) if not perf_gain_tkr.empty else pd.Series(dtype=float)
+            )
+            perf_val = perf_pv.filled0("value_twd").sum(axis=1)
+
         if not combined.empty:
             st.subheader("Portfolio performance")
-            combined_sorted = combined.sort_values("date").reset_index(drop=True)
+            combined_sorted = perf_combined.sort_values("date").reset_index(drop=True)
             combined_sorted["date_dt"] = pd.to_datetime(combined_sorted["date"])
             latest_dt = combined_sorted["date_dt"].max()
 
             # Market gain and prior-day value indexed by datetime, for
             # cumulative-over-window sums and time-weighted returns.
-            gain_by_dt = total_mkt_gain.copy()
+            gain_by_dt = perf_gain.copy()
             gain_by_dt.index = pd.to_datetime(gain_by_dt.index)
-            prev_val_by_dt = val_series.shift()
+            prev_val_by_dt = perf_val.shift()
             prev_val_by_dt.index = pd.to_datetime(prev_val_by_dt.index)
 
             periods = [
@@ -2070,7 +2144,7 @@ def main() -> None:
                 # actually held (so pre-buy days don't show as 0 bars). A day
                 # counts if shares were held at that day's or the prior close,
                 # so a full sell-out day's move still shows.
-                shares_pivot0 = _pivot0(totals_twd, "shares")
+                shares_pivot0 = _pivot0(pv, "shares")
                 stock_gains = []
                 for ticker in mkt_gain_tkr.columns:
                     s_held = shares_pivot0[ticker]
@@ -2155,16 +2229,21 @@ def main() -> None:
                         config={"displaylogo": False},
                     )
 
-        rows = []
-        for mkt in sorted(set(market_map.values())):
-            cols = [t for t, m in market_map.items() if m == mkt and t in ffill_twd.columns]
-            if not cols:
-                continue
-            sub = ffill_twd[cols].sum(axis=1)
-            for d, v in sub.items():
-                if v > 0:
-                    rows.append({"date": d, "market": mkt, "value_twd": v})
-        per_day_market = pd.DataFrame(rows).sort_values("date") if rows else pd.DataFrame()
+        # date × market totals: group the ticker columns by market and sum.
+        per_day_market = pd.DataFrame()
+        if not ffill_twd.empty:
+            by_market = ffill_twd.T.groupby(
+                ffill_twd.columns.map(lambda t: market_map.get(t))
+            ).sum().T
+            per_day_market = (
+                by_market.rename_axis(index="date", columns="market")
+                .stack()
+                .rename("value_twd")
+                .reset_index()
+            )
+            per_day_market = per_day_market[per_day_market["value_twd"] > 0].sort_values(
+                ["date", "market"]
+            )
         if not per_day_market.empty:
             fig1 = px.line(
                 per_day_market,
@@ -2177,7 +2256,7 @@ def main() -> None:
             fig1.update_yaxes(rangemode="tozero")
             st.plotly_chart(fig1, width="stretch")
 
-        stacked = stacked_twd_long(totals_twd)
+        stacked = stacked_twd_long(pv)
         if not stacked.empty:
             fig2 = px.area(
                 stacked,
