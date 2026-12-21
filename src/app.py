@@ -960,14 +960,14 @@ def _ensure_holdings_loaded(ls: LocalStorage) -> bool:
 
             col_apply, col_load = st.columns(2)
             with col_apply:
-                apply_paste = st.button("Apply", use_container_width=True, type="primary")
+                apply_paste = st.button("Apply", width="stretch", type="primary")
             with col_load:
                 # Use on_click so the callback runs BEFORE the next rerun renders
                 # the textarea widget; setting session_state in the same run
                 # would conflict with the already-rendered widget.
                 st.button(
                     "Load template",
-                    use_container_width=True,
+                    width="stretch",
                     on_click=lambda: st.session_state.update(holdings_text_input=TEMPLATE_YAML),
                 )
 
@@ -1032,14 +1032,14 @@ def _ensure_holdings_loaded(ls: LocalStorage) -> bool:
             with csv_col_apply:
                 apply_csv = st.button(
                     "Apply",
-                    use_container_width=True,
+                    width="stretch",
                     type="primary",
                     key="apply_csv_btn",
                 )
             with csv_col_load:
                 st.button(
                     "Load template",
-                    use_container_width=True,
+                    width="stretch",
                     key="load_csv_template",
                     on_click=lambda: st.session_state.update(
                         transactions_text_input=TEMPLATE_CSV
@@ -1407,7 +1407,7 @@ def main() -> None:
             on_change=_persist_theme,
         )
     with refresh_col:
-        if st.button("🔄 Refresh prices", use_container_width=True):
+        if st.button("🔄 Refresh prices", width="stretch"):
             with st.spinner("Fetching from Yahoo Finance..."):
                 msg = refresh_all()
             st.success(msg)
@@ -1444,7 +1444,7 @@ def main() -> None:
     # Now fill the reserved slot at the top — holdings exist at this point.
     with controls_slot.container():
         st.header("Controls")
-        if st.button("🗑️ Clear holdings", use_container_width=True, type="secondary"):
+        if st.button("🗑️ Clear holdings", width="stretch", type="secondary"):
             # Defer to the top-of-run handler so the localStorage delete is sent
             # before this session re-resolves (and re-saves) holdings.
             st.session_state["pending_clear"] = True
@@ -1727,7 +1727,7 @@ def main() -> None:
 
         st.dataframe(
             styled,
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
             column_config={
                 "ticker": st.column_config.Column(pinned=True),
@@ -1781,7 +1781,7 @@ def main() -> None:
             )
             st.dataframe(
                 realized_styled,
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
                 column_config={"ticker": st.column_config.Column(pinned=True)},
             )
@@ -1805,7 +1805,7 @@ def main() -> None:
                     hovertemplate="<b>%{label}</b><br>NT$ %{value:,.0f}<br>%{percent}<extra></extra>",
                 )
                 fig_pie.update_layout(height=420, showlegend=True)
-                st.plotly_chart(fig_pie, use_container_width=True)
+                st.plotly_chart(fig_pie, width="stretch")
             with col_b:
                 market_pie = (
                     pie_df.groupby("market", as_index=False)["market_value_twd"].sum()
@@ -1825,7 +1825,7 @@ def main() -> None:
                     hovertemplate="<b>%{label}</b><br>NT$ %{value:,.0f}<br>%{percent}<extra></extra>",
                 )
                 fig_pie_mkt.update_layout(height=420, showlegend=True)
-                st.plotly_chart(fig_pie_mkt, use_container_width=True)
+                st.plotly_chart(fig_pie_mkt, width="stretch")
 
     with tab_history:
         if prices.empty:
@@ -1850,7 +1850,7 @@ def main() -> None:
                 )
                 fig.update_layout(hovermode="x unified", height=500)
                 fig.update_yaxes(rangemode="tozero")
-                st.plotly_chart(fig, use_container_width=True)
+                st.plotly_chart(fig, width="stretch")
 
     with tab_portfolio:
         ffill_twd = _ffill_pivot(totals_twd)
@@ -1867,16 +1867,14 @@ def main() -> None:
             combined_sorted = combined.sort_values("date").reset_index(drop=True)
             combined_sorted["date_dt"] = pd.to_datetime(combined_sorted["date"])
             latest_dt = combined_sorted["date_dt"].max()
-            latest_val = float(combined_sorted.iloc[-1]["value_twd"])
 
             # Market gain indexed by datetime, for cumulative-over-window sums.
             gain_by_dt = total_mkt_gain.copy()
             gain_by_dt.index = pd.to_datetime(gain_by_dt.index)
-            val_by_dt = combined_sorted.set_index("date_dt")["value_twd"]
 
             periods = [
-                ("1D", pd.Timedelta(days=1)),
-                ("1W", pd.Timedelta(days=7)),
+                ("1D", pd.DateOffset(days=1)),
+                ("1W", pd.DateOffset(days=7)),
                 ("1M", pd.DateOffset(months=1)),
                 ("3M", pd.DateOffset(months=3)),
                 ("6M", pd.DateOffset(months=6)),
@@ -1913,7 +1911,7 @@ def main() -> None:
             )
             fig0.update_layout(hovermode="x unified", height=380, yaxis_title="Value (TWD)")
             fig0.update_yaxes(rangemode="tozero")
-            st.plotly_chart(fig0, use_container_width=True)
+            st.plotly_chart(fig0, width="stretch")
 
             # Shared controls row: range selector (left) + view toggle (right).
             # The same range filters both Total and By Stock views so the user
@@ -1941,7 +1939,7 @@ def main() -> None:
 
             def _cutoff(max_date, choice):
                 if choice == "1W":
-                    return max_date - pd.Timedelta(days=7)
+                    return max_date - pd.DateOffset(days=7)
                 if choice == "1M":
                     return max_date - pd.DateOffset(months=1)
                 if choice == "3M":
@@ -2002,7 +2000,7 @@ def main() -> None:
                     # filtered data (no leftover range from previous window).
                     fig_gain.update_yaxes(title_text="Gain (TWD)", secondary_y=False, autorange=True)
                     fig_gain.update_yaxes(title_text="Gain (%)", secondary_y=True, autorange=True)
-                    st.plotly_chart(fig_gain, use_container_width=True, config={"displaylogo": False})
+                    st.plotly_chart(fig_gain, width="stretch", config={"displaylogo": False})
             else:
                 # Per-ticker market gain, restricted to days the ticker is
                 # actually held (so pre-buy days don't show as 0 bars).
@@ -2086,7 +2084,7 @@ def main() -> None:
                     fig_stock_gain.update_yaxes(autorange=True)
                     st.plotly_chart(
                         fig_stock_gain,
-                        use_container_width=True,
+                        width="stretch",
                         config={"displaylogo": False},
                     )
 
@@ -2111,7 +2109,7 @@ def main() -> None:
             )
             fig1.update_layout(hovermode="x unified", height=380, yaxis_title="Value (TWD)")
             fig1.update_yaxes(rangemode="tozero")
-            st.plotly_chart(fig1, use_container_width=True)
+            st.plotly_chart(fig1, width="stretch")
 
         stacked = stacked_twd_long(totals_twd)
         if not stacked.empty:
@@ -2125,7 +2123,7 @@ def main() -> None:
             )
             fig2.update_layout(hovermode="x unified", height=500)
             fig2.update_yaxes(rangemode="tozero")
-            st.plotly_chart(fig2, use_container_width=True)
+            st.plotly_chart(fig2, width="stretch")
 
 
 if __name__ == "__main__":
