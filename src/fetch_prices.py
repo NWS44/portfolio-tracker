@@ -175,10 +175,27 @@ def aggregate_transactions(transactions: list[dict]) -> tuple[list[dict], list[d
     avg_buy_price). Tickers that net to zero are omitted from holdings but
     still appear in the realized P&L list.
 
+    Raises ValueError if a sell ever takes the running position below zero
+    (selling shares that were never bought). Same-day buys are applied before
+    same-day sells.
+
     Returns (holdings_rows, realized_summary).
     """
     by_ticker: dict[str, dict] = {}
-    for tx in sorted(transactions, key=lambda t: (t["ticker"], t["date"])):
+    running: dict[str, float] = {}
+    ordered = sorted(
+        transactions,
+        key=lambda t: (t["ticker"], t["date"], 0 if t["action"] == "buy" else 1),
+    )
+    for tx in ordered:
+        delta = tx["shares"] if tx["action"] == "buy" else -tx["shares"]
+        running[tx["ticker"]] = running.get(tx["ticker"], 0.0) + delta
+        if running[tx["ticker"]] < -1e-6:
+            raise ValueError(
+                f"{tx['ticker']}: sell on {tx['date']} exceeds shares held "
+                f"(position would be {running[tx['ticker']]:,.4g}). "
+                f"Check for a missing buy row or a typo in shares."
+            )
         agg = by_ticker.setdefault(tx["ticker"], {
             "ticker": tx["ticker"],
             "market": tx["market"],

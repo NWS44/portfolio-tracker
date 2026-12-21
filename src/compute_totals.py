@@ -25,8 +25,11 @@ def shares_held_on_dates(
     Shares step up on buy dates and down on sell dates. For every price date we
     take the cumulative net position as of the most recent transaction on or
     before that date (a step function). Dates before a ticker's first
-    transaction, and any date where the running position is <= 0, are omitted —
-    so a ticker only contributes to the portfolio from its first purchase.
+    transaction are omitted, so a ticker only contributes from its first
+    purchase. After that, a fully sold-out stretch is kept as explicit 0-share
+    rows rather than omitted: downstream pivots forward-fill across market
+    holidays, so a missing row would carry the pre-sale value forward and
+    overstate the portfolio until the next buy.
     """
     if not transactions or prices.empty:
         return pd.DataFrame(columns=["ticker", "date", "shares"])
@@ -60,7 +63,7 @@ def shares_held_on_dates(
         # price date; days before the first buy stay NaN and are dropped.
         axis = sorted(set(cum.index) | set(pdates))
         held = cum.reindex(axis).ffill().reindex(pdates)
-        held = held[held.notna() & (held > 0)]
+        held = held.dropna().clip(lower=0.0)
         out.extend((str(ticker), d, float(v)) for d, v in held.items())
 
     return pd.DataFrame(out, columns=["ticker", "date", "shares"])
@@ -87,11 +90,15 @@ def compute_daily_totals(
     """
     if holdings is None:
         holdings = load_holdings()
-    if holdings.empty:
+    # With a transaction log, an empty `holdings` just means everything was
+    # sold; history while it was held is still computable.
+    if holdings.empty and not transactions:
         return pd.DataFrame(columns=EMPTY_COLUMNS)
 
     if prices is None:
-        prices = load_prices(tickers=holdings["ticker"].tolist())
+        tickers = list(holdings["ticker"])
+        tickers += [t["ticker"] for t in transactions or [] if t["ticker"] not in tickers]
+        prices = load_prices(tickers=tickers)
     if prices.empty:
         return pd.DataFrame(columns=EMPTY_COLUMNS)
 
@@ -106,10 +113,15 @@ def compute_daily_totals(
     if transactions:
         shares_ts = shares_held_on_dates(transactions, prices)
         merged = prices.merge(shares_ts, on=["ticker", "date"], how="inner")
-        currency = holdings[["ticker", "currency"]].drop_duplicates()
-        currency = currency.copy()
-        currency["ticker"] = currency["ticker"].astype(str)
-        merged = merged.merge(currency, on="ticker", how="left")
+        # Currency per ticker: from the transactions themselves when present, so
+        # fully sold-out tickers (absent from `holdings`) still get one instead
+        # of NaN (which downstream TWD conversion would treat as USD).
+        cur_map = {
+            str(t["ticker"]): t["currency"] for t in transactions if t.get("currency")
+        }
+        for t, c in zip(holdings["ticker"], holdings["currency"]):
+            cur_map.setdefault(str(t), c)
+        merged["currency"] = merged["ticker"].map(cur_map)
     else:
         merged = prices.merge(
             holdings[["ticker", "shares", "currency"]],

@@ -1197,23 +1197,29 @@ def _ensure_prices_loaded(tickers: list[str]) -> None:
 
 
 def attach_twd_value(totals: pd.DataFrame, fx: pd.DataFrame) -> pd.DataFrame:
-    """Add a `value_twd` column. Uses USDTWD rate (forward-filled across the date range).
-    TWD rows pass through; USD rows are multiplied by that day's rate.
-    Drops any rows with zero/NaN value (treat as market holiday).
+    """Add `value_twd` and `price_twd` columns. Uses USDTWD rate (forward-filled
+    across the date range). TWD rows pass through; USD rows are multiplied by
+    that day's rate.
+    Drops rows with NaN/negative value. Zero-value rows are kept: zero-price
+    rows were already filtered upstream, so value 0 means a sold-out position,
+    which must stay 0 rather than be forward-filled from the pre-sale value.
     """
     if totals.empty:
         out = totals.copy()
         out["value_twd"] = []
+        out["price_twd"] = []
         out["fx_rate"] = []
         return out
 
     out = totals.copy()
-    out = out[out["value"].notna() & (out["value"] > 0)]
+    out = out[out["value"].notna() & (out["value"] >= 0)]
 
     if fx.empty:
         out = out.copy()
         out["fx_rate"] = float("nan")
-        out["value_twd"] = out["value"].where(out["currency"] == "TWD")
+        is_twd = out["currency"] == "TWD"
+        out["value_twd"] = out["value"].where(is_twd)
+        out["price_twd"] = out["close_price"].where(is_twd)
         return out
 
     fx = fx[["date", "rate"]].drop_duplicates("date").sort_values("date")
@@ -1228,10 +1234,9 @@ def attach_twd_value(totals: pd.DataFrame, fx: pd.DataFrame) -> pd.DataFrame:
     )
 
     out = out.merge(fx_full, on="date", how="left").rename(columns={"rate": "fx_rate"})
-    out["value_twd"] = out.apply(
-        lambda r: r["value"] if r["currency"] == "TWD" else r["value"] * r["fx_rate"],
-        axis=1,
-    )
+    to_twd = out["fx_rate"].where(out["currency"] != "TWD", 1.0)
+    out["value_twd"] = out["value"] * to_twd
+    out["price_twd"] = out["close_price"] * to_twd
     return out
 
 
@@ -1266,8 +1271,12 @@ def combined_twd_series(
     pivot = _ffill_pivot(totals_twd)
     if pivot.empty:
         return pd.DataFrame(columns=["date", "value_twd"])
-    firsts = pivot.replace(0, pd.NA).apply(lambda s: s.first_valid_index())
-    anchor = firsts.min() if start_at_first else firsts.max()
+    # Tickers that are 0 throughout (sold out before this window) have no
+    # first value; drop them so they don't break the min/max of the dates.
+    firsts = pivot.replace(0, pd.NA).apply(lambda s: s.first_valid_index()).dropna()
+    anchor = None
+    if not firsts.empty:
+        anchor = firsts.min() if start_at_first else firsts.max()
     if anchor is not None:
         pivot = pivot.loc[anchor:]
     out = pivot.sum(axis=1).reset_index()
@@ -1286,20 +1295,31 @@ def _pivot0(totals_twd: pd.DataFrame, col: str) -> pd.DataFrame:
     )
 
 
-def market_gain_by_ticker(totals_twd: pd.DataFrame) -> pd.DataFrame:
-    """date × ticker pivot of daily *market* gain in TWD — the day-over-day
-    value change with the cash flow from that day's buys/sells removed.
+def market_gain_by_ticker(
+    totals_twd: pd.DataFrame,
+    value_col: str = "value_twd",
+    price_col: str = "price_twd",
+) -> pd.DataFrame:
+    """date × ticker pivot of daily *market* gain (TWD by default; pass
+    value_col="value", price_col="close_price" for native currency) — the
+    day-over-day value change with the cash flow from that day's buys/sells
+    removed.
 
     A buy/sell changes portfolio value but is not a market gain, so we subtract
     (Δshares × that day's price). For constant holdings Δshares is 0 every day,
     so this equals a plain value.diff() (and it also cleanly zeroes the spike on
-    a ticker's first appearance). Feeds the daily-gain charts and the
-    performance deltas so purchases don't read as gains."""
+    a ticker's first appearance). Feeds the daily-gain charts, the summary
+    cards and the performance figures so purchases don't read as gains."""
     if totals_twd.empty:
         return pd.DataFrame()
-    value = _pivot0(totals_twd, "value_twd")
+    value = _pivot0(totals_twd, value_col)
     shares = _pivot0(totals_twd, "shares")
-    price_per_share = value.div(shares).where(shares > 0, 0.0)
+    if price_col in totals_twd.columns:
+        # Explicit price, so a full sell-out day (shares 0, value 0) still
+        # prices the shares that left at that day's close.
+        price_per_share = _pivot0(totals_twd, price_col)
+    else:
+        price_per_share = value.div(shares).where(shares > 0, 0.0)
     dshares = shares.diff()
     if len(dshares) > 0:
         # First row has no prior day; treat the opening position as bought-in
@@ -1307,6 +1327,25 @@ def market_gain_by_ticker(totals_twd: pd.DataFrame) -> pd.DataFrame:
         dshares.iloc[0] = shares.iloc[0]
     contributions = (dshares * price_per_share).fillna(0.0)
     return value.diff() - contributions
+
+
+def time_weighted_return_pct(gain: pd.Series, prev_value: pd.Series) -> float:
+    """Time-weighted return (%) over a window: chain each day's return
+    gain_t / value_{t-1}. Unlike Σgain / starting value, money added mid-window
+    (which earns nothing until it is in) doesn't inflate the percentage.
+    Days with no prior value (nothing held yet) contribute a 0% return."""
+    r = (gain / prev_value).where(prev_value > 0, 0.0).fillna(0.0)
+    return float(((1.0 + r).prod() - 1.0) * 100.0)
+
+
+def portfolio_tickers(holdings: pd.DataFrame, transactions: list[dict] | None) -> list[str]:
+    """Current holdings plus any ticker that appears in the transaction log, so
+    fully sold-out positions still count toward history while they were held."""
+    tickers = list(holdings["ticker"])
+    for t in transactions or []:
+        if t["ticker"] not in tickers:
+            tickers.append(t["ticker"])
+    return tickers
 
 
 def stacked_twd_long(totals_twd: pd.DataFrame) -> pd.DataFrame:
@@ -1331,7 +1370,7 @@ def refresh_all() -> str:
     holdings = session_holdings()
     if holdings.empty:
         return "No holdings to fetch."
-    tickers = holdings["ticker"].tolist()
+    tickers = portfolio_tickers(holdings, st.session_state.get("transactions"))
     fetch_for_tickers(tickers)
     fetch_fx_rates()
     get_prices.clear()
@@ -1457,14 +1496,19 @@ def main() -> None:
         st.warning("No holdings loaded. Upload your `holdings.yaml` from the sidebar.")
         return
 
-    # Fetch any tickers missing from the shared price cache (e.g. first run on
-    # Streamlit Cloud, or a newly added ticker).
-    _ensure_prices_loaded(holdings["ticker"].tolist())
-
     # When a dated transaction log is present, shares are date-aware (a holding
     # contributes only from its buy date), and "All" spans from the first buy.
     transactions = st.session_state.get("transactions")
     date_aware = bool(transactions)
+    # Include sold-out tickers so history counts them while they were held.
+    tickers = portfolio_tickers(holdings, transactions)
+    market_map = dict(zip(holdings["ticker"], holdings["market"]))
+    for t in transactions or []:
+        market_map.setdefault(t["ticker"], t["market"])
+
+    # Fetch any tickers missing from the shared price cache (e.g. first run on
+    # Streamlit Cloud, or a newly added ticker).
+    _ensure_prices_loaded(tickers)
 
     # Date-range control (main page). "All" = first buy date → today for a
     # transaction log; otherwise the full available price history.
@@ -1502,7 +1546,7 @@ def main() -> None:
 
     start_s = start_d.isoformat()
     end_s = end_d.isoformat()
-    prices = get_prices(tuple(holdings["ticker"].tolist()), start_s, end_s)
+    prices = get_prices(tuple(tickers), start_s, end_s)
     fx = get_fx_rates("USDTWD")
 
     # Compute this session's daily totals in-memory: shared prices × this
@@ -1529,8 +1573,10 @@ def main() -> None:
 
     twd_pivot = _pivot_ffill("value_twd")
     native_pivot = _pivot_ffill("value")
+    # Daily market gain (buy/sell cash flows removed), TWD and native currency.
+    mkt_gain_tkr = market_gain_by_ticker(totals_twd)
+    mkt_gain_native = market_gain_by_ticker(totals_twd, "value", "close_price")
 
-    market_map = dict(zip(holdings["ticker"], holdings["market"]))
     tw_tickers = [t for t, m in market_map.items() if m == "TW" and t in twd_pivot.columns]
     us_tickers = [t for t, m in market_map.items() if m == "US" and t in twd_pivot.columns]
 
@@ -1559,9 +1605,24 @@ def main() -> None:
     us_today_usd = _sum_at(native_pivot, us_tickers, us_today_date)
     us_prev_usd = _sum_at(native_pivot, us_tickers, us_prev_date)
 
+    def _gain_between(
+        gain: pd.DataFrame, cols: list[str], prev_d: str | None, today_d: str | None
+    ) -> float:
+        """Market gain of `cols` over (prev_d, today_d] — buys/sells excluded,
+        so adding money on the latest day doesn't show up as a daily gain."""
+        cols = [c for c in cols if c in gain.columns]
+        if gain.empty or not cols or not prev_d or not today_d:
+            return 0.0
+        window = (gain.index > prev_d) & (gain.index <= today_d)
+        return float(gain.loc[window, cols].fillna(0.0).to_numpy().sum())
+
+    tw_gain_twd = _gain_between(mkt_gain_tkr, tw_tickers, tw_prev_date, tw_today_date)
+    us_gain_twd = _gain_between(mkt_gain_tkr, us_tickers, us_prev_date, us_today_date)
+    us_gain_usd = _gain_between(mkt_gain_native, us_tickers, us_prev_date, us_today_date)
+
     combined_today = tw_today_twd + us_today_twd
     combined_prev = tw_prev_twd + us_prev_twd if (tw_prev_date or us_prev_date) else None
-    combined_delta = (combined_today - combined_prev) if combined_prev else None
+    combined_delta = (tw_gain_twd + us_gain_twd) if combined_prev else None
     combined_delta_pct = (combined_delta / combined_prev * 100.0) if combined_prev else None
 
     fx_today = None
@@ -1606,7 +1667,6 @@ def main() -> None:
             as_of_combined = max(d for d in [tw_today_date, us_today_date] if d) if (tw_today_date or us_today_date) else "—"
             st.caption(f"as of {as_of_combined}")
         with c2:
-            tw_gain_twd = tw_today_twd - tw_prev_twd if tw_prev_twd else 0.0
             tw_gain_pct = (tw_gain_twd / tw_prev_twd * 100.0) if tw_prev_twd else None
             st.metric(
                 label="TW stocks (TWD)",
@@ -1619,8 +1679,6 @@ def main() -> None:
             )
             st.caption(f"as of {tw_today_date or '—'}")
         with c3:
-            us_gain_usd = us_today_usd - us_prev_usd if us_prev_usd else 0.0
-            us_gain_twd = us_today_twd - us_prev_twd if us_prev_twd else 0.0
             us_gain_pct = (us_gain_usd / us_prev_usd * 100.0) if us_prev_usd else None
             us_gain_twd_pct = (us_gain_twd / us_prev_twd * 100.0) if us_prev_twd else None
             st.metric(
@@ -1855,22 +1913,26 @@ def main() -> None:
     with tab_portfolio:
         ffill_twd = _ffill_pivot(totals_twd)
         combined = combined_twd_series(totals_twd, start_at_first=date_aware)
-        # Per-ticker daily market gain (buy/sell cash flows removed). Total is
-        # the row-sum; used for both the gain charts and the performance deltas
-        # so that buying more never reads as a "gain".
-        mkt_gain_tkr = market_gain_by_ticker(totals_twd)
+        # Total daily market gain (buy/sell cash flows removed) = row-sum of the
+        # per-ticker gain computed above; used for both the gain charts and the
+        # performance figures so that buying more never reads as a "gain".
         total_mkt_gain = (
             mkt_gain_tkr.sum(axis=1) if not mkt_gain_tkr.empty else pd.Series(dtype=float)
         )
+        # Combined value per day (holiday-ffilled), for daily return denominators.
+        val_series = _pivot0(totals_twd, "value_twd").sum(axis=1)
         if not combined.empty:
             st.subheader("Portfolio performance")
             combined_sorted = combined.sort_values("date").reset_index(drop=True)
             combined_sorted["date_dt"] = pd.to_datetime(combined_sorted["date"])
             latest_dt = combined_sorted["date_dt"].max()
 
-            # Market gain indexed by datetime, for cumulative-over-window sums.
+            # Market gain and prior-day value indexed by datetime, for
+            # cumulative-over-window sums and time-weighted returns.
             gain_by_dt = total_mkt_gain.copy()
             gain_by_dt.index = pd.to_datetime(gain_by_dt.index)
+            prev_val_by_dt = val_series.shift()
+            prev_val_by_dt.index = pd.to_datetime(prev_val_by_dt.index)
 
             periods = [
                 ("1D", pd.DateOffset(days=1)),
@@ -1883,7 +1945,8 @@ def main() -> None:
             ]
 
             # Performance = market gain over the window (excludes money added by
-            # purchases), as a % of the portfolio value at the window's start.
+            # purchases), and its time-weighted return: daily returns chained,
+            # so money added mid-window doesn't inflate the percentage.
             perf_cols = st.columns(len(periods))
             for col, (label, offset) in zip(perf_cols, periods):
                 target = latest_dt - offset
@@ -1892,9 +1955,11 @@ def main() -> None:
                     if past.empty:
                         st.metric(label=label, value="N/A")
                     else:
-                        past_val = float(past.iloc[-1]["value_twd"])
-                        delta = float(gain_by_dt[gain_by_dt.index > target].sum())
-                        delta_pct = (delta / past_val * 100.0) if past_val > 0 else 0.0
+                        in_window = gain_by_dt.index > target
+                        delta = float(gain_by_dt[in_window].sum())
+                        delta_pct = time_weighted_return_pct(
+                            gain_by_dt[in_window], prev_val_by_dt[in_window]
+                        )
                         st.metric(
                             label=label,
                             value=f"{delta:+,.0f}",
@@ -1953,7 +2018,6 @@ def main() -> None:
             if gain_view == "Total":
                 # Market gain (buys/sells removed), as % of the prior day's
                 # combined value.
-                val_series = _pivot0(totals_twd, "value_twd").sum(axis=1)
                 gain = pd.DataFrame({
                     "date": total_mkt_gain.index,
                     "gain_twd": total_mkt_gain.values,
@@ -2003,11 +2067,14 @@ def main() -> None:
                     st.plotly_chart(fig_gain, width="stretch", config={"displaylogo": False})
             else:
                 # Per-ticker market gain, restricted to days the ticker is
-                # actually held (so pre-buy days don't show as 0 bars).
+                # actually held (so pre-buy days don't show as 0 bars). A day
+                # counts if shares were held at that day's or the prior close,
+                # so a full sell-out day's move still shows.
                 shares_pivot0 = _pivot0(totals_twd, "shares")
                 stock_gains = []
                 for ticker in mkt_gain_tkr.columns:
-                    held = shares_pivot0[ticker] > 0
+                    s_held = shares_pivot0[ticker]
+                    held = (s_held > 0) | (s_held.shift() > 0)
                     s = mkt_gain_tkr[ticker][held]
                     if s.empty:
                         continue
@@ -2088,7 +2155,6 @@ def main() -> None:
                         config={"displaylogo": False},
                     )
 
-        market_map = dict(zip(holdings["ticker"], holdings["market"]))
         rows = []
         for mkt in sorted(set(market_map.values())):
             cols = [t for t, m in market_map.items() if m == mkt and t in ffill_twd.columns]
