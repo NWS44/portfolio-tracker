@@ -1769,6 +1769,14 @@ def main() -> None:
                     else None
                 ),
             )
+            # The TWD change mixes the stock move with the USD→TWD rate move,
+            # so it can have the opposite sign of the USD change. Split it.
+            if us_gain_twd_pct is not None and fx_today:
+                price_part = us_gain_usd * fx_today
+                fx_part = us_gain_twd - price_part
+                st.caption(
+                    f"= price {price_part:+,.0f}  ·  FX rate {fx_part:+,.0f}"
+                )
             st.caption(f"as of {us_today_date or '—'}")
 
     tab_holdings, tab_history, tab_portfolio = st.tabs(
