@@ -1786,9 +1786,10 @@ def main() -> None:
     with tab_holdings:
         sorted_t = totals_twd.sort_values(["ticker", "date"]).copy()
         sorted_t["prev_close"] = sorted_t.groupby("ticker")["close_price"].shift(1)
+        sorted_t["prev_fx"] = sorted_t.groupby("ticker")["fx_rate"].shift(1)
         last_prices = (
             sorted_t.groupby("ticker", as_index=False)
-            .tail(1)[["ticker", "date", "close_price", "prev_close", "fx_rate"]]
+            .tail(1)[["ticker", "date", "close_price", "prev_close", "fx_rate", "prev_fx"]]
             .rename(columns={"date": "as_of", "close_price": "last_close"})
         )
         view = holdings.merge(last_prices, on="ticker", how="left")
@@ -1808,6 +1809,16 @@ def main() -> None:
         view["market_value_twd"] = view["market_value"] * to_twd
         view["cost_value_twd"] = view["cost_value"] * to_twd
         view["unrealized_pl_twd"] = view["market_value_twd"] - view["cost_value_twd"]
+        # daily_gain (TWD) above is the price move only, valued at today's
+        # rate. The USD→TWD move on yesterday's value is the FX effect; price
+        # + FX together equal the change in TWD value shown on the cards.
+        is_usd = view["currency"] != "TWD"
+        view["fx_effect_twd"] = (
+            view["shares"] * view["prev_close"] * (view["fx_rate"] - view["prev_fx"])
+        ).where(is_usd, 0.0)
+        view["prev_value_twd"] = (
+            view["shares"] * view["prev_close"] * view["prev_fx"].where(is_usd, 1.0)
+        )
         # Build a Styler so gain/loss columns render green/red.
         # NumberColumn formats don't support per-cell color, but Styler
         # via st.dataframe does — at the cost of losing column_config
@@ -1835,7 +1846,42 @@ def main() -> None:
             }
         )
 
-        styled = view_table.style.format({
+        # Summary rows (hidden with "Hide totals"): the FX effect on US
+        # holdings, then a Total whose daily gain includes it, so the table
+        # adds up to the Combined Total card.
+        summary_rows = []
+        if not hide_summary and not view.empty:
+            fx_effect = float(view["fx_effect_twd"].fillna(0.0).sum())
+            if is_usd.any():
+                summary_rows.append({
+                    "ticker": "FX effect", "market": "US",
+                    "daily_gain (TWD)": fx_effect,
+                })
+            total_gain = float(view["daily_gain_twd"].fillna(0.0).sum()) + fx_effect
+            prev_total = float(view["prev_value_twd"].fillna(0.0).sum())
+            total_mv = float(view["market_value_twd"].fillna(0.0).sum())
+            total_cost = float(view["cost_value_twd"].fillna(0.0).sum())
+            total_pl = float(view["unrealized_pl_twd"].fillna(0.0).sum())
+            summary_rows.append({
+                "ticker": "Total", "market": "",
+                "daily_gain (TWD)": total_gain,
+                "daily_gain %": total_gain / prev_total * 100.0 if prev_total else None,
+                "market_value (TWD)": total_mv,
+                "cost_value (TWD)": total_cost,
+                "unrealized_pl (TWD)": total_pl,
+                "unrealized_pl_pct": total_pl / total_cost * 100.0 if total_cost else None,
+            })
+        n_stock_rows = len(view_table)
+        if summary_rows:
+            view_table = pd.concat(
+                [view_table.reset_index(drop=True), pd.DataFrame(summary_rows)],
+                ignore_index=True,
+            )
+        else:
+            view_table = view_table.reset_index(drop=True)
+        summary_idx = list(range(n_stock_rows, len(view_table)))
+
+        formats = {
             "shares": "{:,.2f}",
             "cost_basis": "{:,.2f}",
             "last_close": "{:,.2f}",
@@ -1845,13 +1891,23 @@ def main() -> None:
             "cost_value (TWD)": "{:,.0f}",
             "unrealized_pl (TWD)": "{:+,.0f}",
             "unrealized_pl_pct": "{:+.2f}%",
-        }, na_rep="—").map(
+        }
+        styled = view_table.style.format(formats, na_rep="—").map(
             _color_sign,
             subset=[
                 "daily_gain (TWD)", "daily_gain %",
                 "unrealized_pl (TWD)", "unrealized_pl_pct",
             ],
         )
+        if summary_idx:
+            # Blank (not "—") for cells that don't apply to summary rows.
+            styled = styled.format(
+                formats, na_rep="", subset=pd.IndexSlice[summary_idx, list(formats)]
+            ).apply(
+                lambda row: ["font-weight:bold"] * len(row)
+                if row.name in summary_idx else [""] * len(row),
+                axis=1,
+            )
 
         st.dataframe(
             styled,
